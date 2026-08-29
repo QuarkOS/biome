@@ -1,4 +1,4 @@
-use super::resolver::ResolutionCtx;
+use super::{imports::MAX_NAMESPACE_IMPORT_MEMBER_STEPS, resolver::ResolutionCtx};
 use crate::js_module_info::TsBindingReferenceExt;
 use biome_js_type_info::{
     Path, TypeImportQualifier, TypeReference, TypeReferenceQualifier, TypeResolverLevel,
@@ -99,7 +99,25 @@ impl<'db> ResolutionCtx<'db, '_> {
                 .and_then(|reference| reference.get_binding_id_for_qualifier(qualifier))
                 .and_then(|id| self.js_info.semantic_model.binding_by_id(id));
             if let Some(binding) = binding {
-                let mut target = if binding.is_imported()
+                let binding_is_imported = binding.is_imported();
+                let binding_range = binding.syntax().text_trimmed_range();
+                let mut consumed_members = 0;
+                let projected_member = members.first().and_then(|member| {
+                    self.resolve_namespace_import_member(
+                        &TypeReference::Qualifier(Box::new(TypeReferenceQualifier {
+                            path: Path::from(identifier.clone()),
+                            type_parameters: Box::default(),
+                            scope_id: qualifier.scope_id,
+                            type_only: qualifier.type_only,
+                            excluded_binding_id: qualifier.excluded_binding_id,
+                        })),
+                        member,
+                    )
+                });
+                let mut target = if let Some(projected_member) = projected_member {
+                    consumed_members = 1;
+                    projected_member
+                } else if binding_is_imported
                     && let Some(import) = self.js_info.static_imports.get(identifier.text())
                 {
                     self.resolve_import(&TypeImportQualifier {
@@ -108,16 +126,10 @@ impl<'db> ResolutionCtx<'db, '_> {
                         type_only: qualifier.type_only,
                     })
                 } else {
-                    self.js_info
-                        .raw_binding_types
-                        .get(&binding.syntax().text_trimmed_range())
-                        .cloned()
-                        .map_or(InferredTypeData::Unknown, |reference| {
-                            self.resolve(&reference)
-                        })
+                    self.resolve_local_binding(binding_range)
                 };
 
-                for member in &members {
+                for member in members.iter().skip(consumed_members) {
                     let Some(member_ty) =
                         self.resolve_static_member_expression(target, member.text())
                     else {
@@ -237,6 +249,99 @@ impl<'db> ResolutionCtx<'db, '_> {
         }
 
         InferredTypeData::Unknown
+    }
+
+    pub(super) fn resolve_namespace_import_member(
+        &mut self,
+        reference: &TypeReference,
+        member: &Text,
+    ) -> Option<InferredTypeData<'db>> {
+        self.resolve_namespace_import_member_with_steps(
+            reference,
+            member,
+            MAX_NAMESPACE_IMPORT_MEMBER_STEPS,
+        )
+    }
+
+    pub(super) fn resolve_namespace_import_member_with_steps(
+        &mut self,
+        reference: &TypeReference,
+        member: &Text,
+        mut remaining_projection_steps: usize,
+    ) -> Option<InferredTypeData<'db>> {
+        let mut reference = reference.clone();
+        while remaining_projection_steps > 0 {
+            remaining_projection_steps -= 1;
+            if let TypeReference::Import(import) = &reference {
+                return self.resolve_import_member_with_steps(
+                    import,
+                    member,
+                    remaining_projection_steps,
+                );
+            }
+
+            if let TypeReference::Resolved(resolved_id) = &reference {
+                if resolved_id.level() != TypeResolverLevel::Thin {
+                    return None;
+                }
+                let raw = self.js_info.raw_types.get(resolved_id.id().index())?;
+                if let biome_js_type_info::RawTypeData::Reference(next) = raw {
+                    reference = next.clone();
+                    continue;
+                }
+                if let biome_js_type_info::RawTypeData::TypeofValue(value) = raw
+                    && value.ty.is_unknown()
+                {
+                    reference =
+                        TypeReference::Qualifier(Box::new(TypeReferenceQualifier::from_path(
+                            value.scope_id.unwrap_or(biome_js_semantic::ScopeId::GLOBAL),
+                            value.identifier.clone(),
+                        )));
+                    continue;
+                }
+                return None;
+            }
+
+            let TypeReference::Qualifier(qualifier) = &reference else {
+                return None;
+            };
+            let identifier = qualifier.path.identifier()?;
+            let mut scope = self
+                .js_info
+                .semantic_model
+                .scope_from_id(qualifier.scope_id);
+            let next = loop {
+                let binding = scope
+                    .get_binding_reference(identifier.text())
+                    .and_then(|binding_reference| {
+                        binding_reference.get_binding_id_for_qualifier(qualifier)
+                    })
+                    .and_then(|id| self.js_info.semantic_model.binding_by_id(id));
+                if let Some(binding) = binding {
+                    if binding.is_imported() {
+                        let import = self.js_info.static_imports.get(identifier.text())?;
+                        return self.resolve_import_member_with_steps(
+                            &TypeImportQualifier {
+                                symbol: import.symbol.clone(),
+                                resolved_path: import.resolved_path.clone(),
+                                type_only: qualifier.type_only,
+                            },
+                            member,
+                            remaining_projection_steps,
+                        );
+                    }
+                    break self
+                        .js_info
+                        .raw_binding_types
+                        .get(&binding.syntax().text_trimmed_range())
+                        .cloned();
+                }
+                scope = scope.parent()?;
+            };
+            reference = next?;
+        }
+
+        None
     }
 
     fn resolve_global_member_qualifier(

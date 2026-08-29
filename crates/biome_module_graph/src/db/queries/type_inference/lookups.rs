@@ -147,9 +147,9 @@ fn infer_binding_type_impl<'db>(
         return None;
     }
 
-    let reference = js_info.raw_binding_types.get(&range)?.clone();
-    let mut ctx = ResolutionCtx::new(db, module, &js_info, import_resolution);
-    Some(ctx.resolve(&reference))
+    js_info.raw_binding_types.get(&range)?;
+    let ctx = ResolutionCtx::new(db, module, &js_info, import_resolution);
+    Some(ctx.resolve_root_binding(range))
 }
 
 fn infer_local_type_impl<'db>(
@@ -166,8 +166,8 @@ fn infer_local_type_impl<'db>(
         return None;
     }
 
-    let mut ctx = ResolutionCtx::new(db, module, &js_info, import_resolution);
-    Some(ctx.resolve_raw_type_id(TypeId::new(type_id.index())))
+    let ctx = ResolutionCtx::new(db, module, &js_info, import_resolution);
+    Some(ctx.resolve_root_declaration(TypeId::new(type_id.index())))
 }
 
 // #endregion
